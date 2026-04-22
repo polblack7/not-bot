@@ -238,9 +238,11 @@ contract FlashLoan is IFlashLoanSimpleReceiver, Ownable2Step, Pausable, Reentran
         // Leg 2 — sell tokenOut at a higher price, receiving asset back
         uint256 amountBack = _swap(sellDexType, sellRouter, tokenOut, asset, amountOut, sellFee);
 
-        // Profitability check: must cover flash-loan premium + owner's minimum
+        // Profitability check: must cover flash-loan premium + owner's minimum.
+        // Split into two steps to avoid overflow when minProfit is user-supplied.
         uint256 totalOwed = amount + premium;
-        require(amountBack >= totalOwed + minProfit, "Arb not profitable");
+        require(amountBack >= totalOwed, "Arb not profitable");
+        require(amountBack - totalOwed >= minProfit, "Arb not profitable");
 
         emit ArbitrageExecuted(asset, tokenOut, amount, amountBack - totalOwed);
 

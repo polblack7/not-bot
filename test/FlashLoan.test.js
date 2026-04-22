@@ -571,4 +571,140 @@ describe("FlashLoan — arbitrage", function () {
       expect(parsed.args.profit).to.equal(EXPECTED_PROFIT);
     });
   });
+
+  // ── arithmetic overflow / underflow ────────────────────────────────────────
+
+  describe("Arithmetic overflow / underflow", function () {
+
+    // ── FlashLoan.sol ──────────────────────────────────────────────────────
+
+    it("does NOT overflow when minProfit = type(uint256).max", async function () {
+      // Before the fix: totalOwed + minProfit would Panic(0x11).
+      // After the fix: amountBack - totalOwed < max  →  readable "Arb not profitable".
+      const { flashLoan, tokenA, tokenB, buyRouterV2, sellRouterV2 } =
+        await loadFixture(deployFixture);
+
+      const MAX_UINT256 = ethers.MaxUint256;
+
+      const params = encodeParams(
+        await tokenB.getAddress(),
+        DEX_V2, await buyRouterV2.getAddress(),  0,
+        DEX_V2, await sellRouterV2.getAddress(), 0,
+        MAX_UINT256
+      );
+
+      // Must revert with the business-logic message, not a Panic.
+      await expect(
+        flashLoan.requestFlashLoan(await tokenA.getAddress(), ethers.parseEther("1"), params)
+      ).to.be.revertedWith("Arb not profitable");
+    });
+
+    it("does NOT overflow when minProfit = type(uint256).max - 1", async function () {
+      const { flashLoan, tokenA, tokenB, buyRouterV2, sellRouterV2 } =
+        await loadFixture(deployFixture);
+
+      const params = encodeParams(
+        await tokenB.getAddress(),
+        DEX_V2, await buyRouterV2.getAddress(),  0,
+        DEX_V2, await sellRouterV2.getAddress(), 0,
+        ethers.MaxUint256 - 1n
+      );
+
+      await expect(
+        flashLoan.requestFlashLoan(await tokenA.getAddress(), ethers.parseEther("1"), params)
+      ).to.be.revertedWith("Arb not profitable");
+    });
+
+    it("profit check passes when minProfit equals exact profit (boundary)", async function () {
+      // Exact profit: amountBack - totalOwed — must succeed, not revert.
+      const { flashLoan, tokenA, tokenB, buyRouterV2, sellRouterV2 } =
+        await loadFixture(deployFixture);
+
+      const BORROW      = ethers.parseEther("1");
+      const PREMIUM     = (BORROW * 5n) / 10_000n;
+      const AMOUNT_BACK = (BORROW * 2n * 55n) / 100n;
+      const EXACT_PROFIT = AMOUNT_BACK - (BORROW + PREMIUM);
+
+      const params = encodeParams(
+        await tokenB.getAddress(),
+        DEX_V2, await buyRouterV2.getAddress(),  0,
+        DEX_V2, await sellRouterV2.getAddress(), 0,
+        EXACT_PROFIT
+      );
+
+      await expect(
+        flashLoan.requestFlashLoan(await tokenA.getAddress(), BORROW, params)
+      ).to.emit(flashLoan, "ArbitrageExecuted");
+    });
+
+    it("reverts with 'Arb not profitable' when minProfit exceeds actual profit by 1 wei", async function () {
+      const { flashLoan, tokenA, tokenB, buyRouterV2, sellRouterV2 } =
+        await loadFixture(deployFixture);
+
+      const BORROW       = ethers.parseEther("1");
+      const PREMIUM      = (BORROW * 5n) / 10_000n;
+      const AMOUNT_BACK  = (BORROW * 2n * 55n) / 100n;
+      const EXACT_PROFIT = AMOUNT_BACK - (BORROW + PREMIUM);
+
+      const params = encodeParams(
+        await tokenB.getAddress(),
+        DEX_V2, await buyRouterV2.getAddress(),  0,
+        DEX_V2, await sellRouterV2.getAddress(), 0,
+        EXACT_PROFIT + 1n
+      );
+
+      await expect(
+        flashLoan.requestFlashLoan(await tokenA.getAddress(), BORROW, params)
+      ).to.be.revertedWith("Arb not profitable");
+    });
+
+    // ── MockERC20 underflow ────────────────────────────────────────────────
+
+    it("MockERC20.transfer reverts with readable error when balance is zero", async function () {
+      const { tokenA, alice } = await loadFixture(deployFixture);
+      // alice has no tokenA at all
+      await expect(
+        tokenA.connect(alice).transfer(alice.address, 1n)
+      ).to.be.revertedWith("MockERC20: insufficient balance");
+    });
+
+    it("MockERC20.transfer reverts when transferring more than balance", async function () {
+      const { tokenA, alice } = await loadFixture(deployFixture);
+      await tokenA.mint(alice.address, ethers.parseEther("1"));
+
+      await expect(
+        tokenA.connect(alice).transfer(alice.address, ethers.parseEther("2"))
+      ).to.be.revertedWith("MockERC20: insufficient balance");
+    });
+
+    it("MockERC20.transferFrom reverts with readable error when allowance is insufficient", async function () {
+      const { tokenA, owner, alice } = await loadFixture(deployFixture);
+      await tokenA.mint(owner.address, ethers.parseEther("10"));
+      // alice has no allowance
+      await expect(
+        tokenA.connect(alice).transferFrom(owner.address, alice.address, ethers.parseEther("1"))
+      ).to.be.revertedWith("MockERC20: insufficient allowance");
+    });
+
+    it("MockERC20.transferFrom reverts with readable error when balance is insufficient despite allowance", async function () {
+      const { tokenA, owner, alice } = await loadFixture(deployFixture);
+      // Give alice a large allowance but owner has no tokens
+      await tokenA.connect(owner).approve(alice.address, ethers.parseEther("100"));
+
+      await expect(
+        tokenA.connect(alice).transferFrom(owner.address, alice.address, ethers.parseEther("1"))
+      ).to.be.revertedWith("MockERC20: insufficient balance");
+    });
+
+    it("MockERC20.transferFrom succeeds and decrements allowance correctly", async function () {
+      const { tokenA, owner, alice } = await loadFixture(deployFixture);
+      await tokenA.mint(owner.address, ethers.parseEther("5"));
+      await tokenA.connect(owner).approve(alice.address, ethers.parseEther("3"));
+
+      await tokenA.connect(alice).transferFrom(owner.address, alice.address, ethers.parseEther("2"));
+
+      expect(await tokenA.balanceOf(alice.address)).to.equal(ethers.parseEther("2"));
+      expect(await tokenA.allowance(owner.address, alice.address)).to.equal(ethers.parseEther("1"));
+    });
+  });
 });
