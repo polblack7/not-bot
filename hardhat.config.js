@@ -28,5 +28,16 @@ module.exports = {
           },
         }
       : {}),
+    ...(process.env.TENDERLY_RPC_URL && process.env.PRIVATE_KEY
+      ? {
+          tenderly: {
+            url: process.env.TENDERLY_RPC_URL,
+            accounts: [process.env.PRIVATE_KEY],
+            chainId: process.env.TENDERLY_CHAIN_ID
+              ? Number(process.env.TENDERLY_CHAIN_ID)
+              : 1,
+          },
+        }
+      : {}),
   },
 };

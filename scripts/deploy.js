@@ -4,8 +4,10 @@ const path = require("path");
 
 // Aave V3 PoolAddressesProvider addresses
 const ADDRESSES_PROVIDER = {
-  sepolia: "0x012bAC54348C0E635dCAc9D5FB99f06F24136C9A",
-  mainnet: "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e",
+  sepolia:  "0x012bAC54348C0E635dCAc9D5FB99f06F24136C9A",
+  mainnet:  "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e",
+  // Tenderly Virtual TestNets fork mainnet, so the live Aave address works.
+  tenderly: "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e",
 };
 
 async function main() {
