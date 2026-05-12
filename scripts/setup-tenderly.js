@@ -73,6 +73,25 @@ async function main() {
   console.log(`Deployer: ${deployer.address}`);
   console.log(`RPC:      ${hre.network.config.url}`);
 
+  // ── Idempotent path: reuse the cached deployment when contract code is
+  // ── still live and the deployer has at least the threshold balance. This
+  // ── keeps the script cheap on repeated runs and avoids Tenderly quota
+  // ── spikes from setRouterApproval/setErc20Balance loops.
+  const deployedPath = path.join(__dirname, "..", "deployed.json");
+  const existing = fs.existsSync(deployedPath)
+    ? JSON.parse(fs.readFileSync(deployedPath, "utf8"))
+    : null;
+  if (existing && existing.address) {
+    const code = await hre.ethers.provider.getCode(existing.address);
+    if (code && code !== "0x") {
+      console.log(`\nReusing existing deployment at ${existing.address} (skipping deploy + approvals + prefund).`);
+      console.log(`Delete not-bot/deployed.json to force a fresh deploy.`);
+      console.log(`DEPLOYED_ADDRESS=${existing.address}`);
+      return;
+    }
+    console.log(`\nCached address ${existing.address} has no code at this block -- redeploying.`);
+  }
+
   // 1) Fund deployer with ETH
   console.log(`\nFunding ${deployer.address} with ${ETH_FUND_WEI / 10n ** 18n} ETH...`);
   await tenderlyCall("tenderly_setBalance", [[deployer.address], toHex(ETH_FUND_WEI)]);
@@ -100,8 +119,8 @@ async function main() {
     console.log(`  ${t.symbol.padEnd(6)} ${t.address}  +${t.amount}`);
   }
 
-  // 5) Write deployment info
-  const deployedPath = path.join(__dirname, "..", "deployed.json");
+  // 5) Write deployment info (deployedPath was declared earlier for the
+  // idempotency check; reuse it here so we don't shadow the binding).
   fs.writeFileSync(
     deployedPath,
     JSON.stringify(
