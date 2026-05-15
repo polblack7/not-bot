@@ -31,12 +31,15 @@ contract MockERC20 {
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
+        require(balanceOf[msg.sender] >= amount, "MockERC20: insufficient balance");
         balanceOf[msg.sender] -= amount;
         balanceOf[to]         += amount;
         return true;
     }
 
     function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(allowance[from][msg.sender] >= amount, "MockERC20: insufficient allowance");
+        require(balanceOf[from] >= amount, "MockERC20: insufficient balance");
         allowance[from][msg.sender] -= amount;
         balanceOf[from]             -= amount;
         balanceOf[to]               += amount;
