@@ -1,255 +1,256 @@
-# FlashLoan Arbitrage — Developer Guide
+# ØNE-ARB — Гайд по сборке и запуску
 
-## Overview
+Проект состоит из 4 компонентов:
 
-`FlashLoan.sol` borrows a token from Aave V3, executes a two-leg DEX swap
-(buy cheap → sell expensive), repays the loan, and keeps the spread as profit.
-All of this happens atomically in a single transaction — if any step fails the
-whole transaction reverts and no funds are lost.
+- **`not-mini-app/backend/`** — FastAPI (REST API + Telegram-бот)
+- **`not-mini-app/frontend/`** — React + Vite (Telegram Mini App)
+- **`not-dex-monitor/`** — Python-сервис мониторинга DEX
+- **`not-bot/`** — Solidity-контракт FlashLoan (Hardhat)
 
+Все компоненты управляются из корневой папки через `Makefile` и `docker-compose.yml`.
+
+---
+
+## 1. Требования
+
+| Инструмент | Минимальная версия | Зачем |
+|---|---|---|
+| Docker + Docker Compose | 24+ | Основной способ запуска |
+| Node.js | 20+ | Frontend, контракт (только если запускать вне Docker) |
+| Python | 3.14 | DEX-монитор (вне Docker) |
+| ngrok | любая | Прокинуть локальный фронт в Telegram WebApp |
+
+Опционально:
+- **Foundry / anvil** — для fork-тестов монитора (`make test-monitor-integration`).
+- **MongoDB** — если запускаешь без Docker (иначе Mongo поднимается в контейнере).
+
+---
+
+## 2. Первичная настройка
+
+### 2.1 Клонирование репозиториев
+
+Проект состоит из трёх Git-репозиториев, лежащих рядом в одной корневой папке:
+
+```bash
+mkdir DIPLOMA && cd DIPLOMA
+git clone git@github.com:polblack7/not-mini-app.git
+git clone git@github.com:polblack7/not-dex-monitor.git
+git clone git@github.com:polblack7/not-bot.git
 ```
-Owner
-  │
-  ▼
-requestFlashLoan(asset, amount, params)
-  │
-  ▼
-Aave Pool ──► sends `amount` of `asset` to FlashLoan contract
-  │
-  ▼
-executeOperation() [called by pool]
-  ├── Leg 1: swap asset → tokenOut  on buyRouter  (cheap DEX)
-  ├── Leg 2: swap tokenOut → asset  on sellRouter (expensive DEX)
-  ├── Assert: received ≥ principal + premium + minProfit
-  └── Approve pool to pull back principal + premium
-  │
-  ▼
-Profit stays in the contract → owner calls withdraw()
+
+Дополнительно в корень кладутся файлы:
+`Makefile`, `docker-compose.yml`, `docker-compose.override.yml`, `Caddyfile.dev`,
+`seed.js`, `.env.example`.
+Вот ссылка на них: https://disk.360.yandex.ru/d/Q6rYP6vfkpakaw
+
+### 2.2 Создание `.env`
+
+```bash
+cp .env.example .env
+```
+
+Затем откройте `.env` и заполните значения:
+
+| Переменная | Где взять |
+|---|---|
+| `BOT_TOKEN` | [@BotFather](https://t.me/BotFather) → создать бота |
+| `MINIAPP_URL` | URL ngrok-туннеля (см. шаг 4) |
+| `JWT_SECRET` | `openssl rand -hex 32` |
+| `INTERNAL_API_KEY` | любая длинная строка |
+| `ACCESS_TOKEN_MASTER` | любая строка (этот токен вводит пользователь на экране Connect) |
+| `WALLET_ENCRYPTION_KEY` | `openssl rand -hex 16` (32 символа) |
+| `MONGO_URL` | для Docker: `mongodb://mongo:27017/onearb`. Для облака — строка из MongoDB Atlas |
+| `ETH_RPC_URL` | Infura / Alchemy / Tenderly Virtual TestNet |
+| `CORS_ORIGINS` | тот же URL, что в `MINIAPP_URL` |
+| `DEPLOY_NETWORK`, `DEPLOY_RPC_URL` | только если планируется деплой контракта |
+| `TENDERLY_RPC_URL`, `TENDERLY_CHAIN_ID` | только для демо на Tenderly TestNet |
+| `VITE_*` | значения по умолчанию обычно ок; `VITE_APP_URL` = `MINIAPP_URL` |
+
+> Frontend-переменные (`VITE_*`) живут в **корневом** `.env` — Vite сконфигурирован читать их оттуда через `envDir`.
+
+### 2.3 Создать Telegram-бота и привязать Mini App
+
+1. У `@BotFather`: `/newbot` → получить `BOT_TOKEN`.
+2. У того же бота: `/newapp` → выбрать бота → ввести URL Mini App (тот же, что `MINIAPP_URL`).
+3. (опционально) `/setmenubutton` → URL Mini App — кнопка появится в чате бота.
+
+---
+
+## 3. Запуск через Docker (рекомендуется)
+
+Поднимает всё разом: Mongo + API + Bot + Monitor + Frontend (за nginx) + Caddy.
+
+```bash
+docker compose up --build
+```
+
+Compose автоматически применяет `docker-compose.override.yml` — это dev-режим (plain HTTP, Mongo проброшен на хост `:27017`, Caddy в dev-режиме).
+
+**Проверка:**
+- API: `http://localhost:8000/openapi.json`
+- Frontend (через Caddy): `http://localhost`
+- MongoDB: `mongodb://localhost:27017`
+
+**Остановить / посмотреть логи:**
+```bash
+make down                  # docker compose down
+make logs                  # все логи
+make logs-api              # только API
+make logs-monitor          # только монитор
+make rebuild               # пересобрать всё
+make rebuild-web           # пересобрать только фронт
+```
+
+### 3.1 Production-режим
+
+Для продакшна (реальный домен + TLS через Caddy):
+
+```bash
+docker compose -f docker-compose.yml up --build
+```
+
+Флаг `-f` отключает `override.yml`. В этом режиме Caddy использует `not-mini-app/infra/Caddyfile` (нужны прописанные DNS-записи и доступ к 80/443 портам).
+
+---
+
+## 4. Telegram WebApp через ngrok
+
+Telegram требует HTTPS для Mini App. Локально это решается через ngrok:
+
+```bash
+ngrok http 80
+```
+
+Вы получите URL вида `https://random-name.ngrok-free.dev`. Поместите его в `.env`:
+
+```env
+MINIAPP_URL=https://random-name.ngrok-free.dev
+CORS_ORIGINS=https://random-name.ngrok-free.dev
+VITE_APP_URL=https://random-name.ngrok-free.dev
+```
+
+Также обновите URL в настройках Mini App через `@BotFather`.
+
+Перезапустите стек:
+```bash
+make down && make up
 ```
 
 ---
 
-## Prerequisites
+## 5. Заполнение БД тестовыми данными
 
-| Tool | Version |
-|---|---|
-| Node.js | ≥ 18 |
-| npm | ≥ 9 |
+После первого запуска можно засеять Mongo тестовыми пользователями, операциями и opportunities:
+
+```bash
+make seed
+# = node seed.js
+```
+
+Скрипт работает с `MONGO_URL` из `.env`.
+
+---
+
+## 6. Smart-контракт (опционально)
+
+Только если нужно задеплоить `FlashLoan.sol`:
 
 ```bash
 cd not-bot
 npm install
+cd ..
+
+# Скомпилировать
+make contract-compile
+
+# Прогнать тесты Hardhat
+make test-contract
+
+# Деплой
+make deploy NETWORK=sepolia
+make deploy NETWORK=mainnet
+make setup-tenderly         # деплой на Tenderly Virtual TestNet
+```
+
+`make deploy` автоматически парсит адрес из stdout `deploy.js` и пушит его в backend.
+
+---
+
+## 7. Запуск без Docker (локально, отдельные процессы)
+
+Полезно для дебага одного компонента.
+
+### 7.1 Установить зависимости
+
+```bash
+make install        # все зависимости разом
+# или поштучно:
+make install-backend
+make install-frontend
+make install-monitor
+make install-bot
+```
+
+> DEX-монитор требует **Python 3.14**: `python3.14 -m pip install -r not-dex-monitor/requirements.txt`.
+
+### 7.2 Запустить процессы
+
+В разных терминалах:
+
+```bash
+make api          # FastAPI на :8000
+make bot          # aiogram-бот
+make frontend     # Vite dev-сервер на :5173 (или :80 при `npm run dev`)
+make monitor      # DEX-монитор
+```
+
+Для этого режима нужна локальная MongoDB на `:27017` (или Mongo из Docker — поднимите отдельным контейнером).
+
+---
+
+## 8. Тесты
+
+```bash
+make test                       # весь тестовый прогон (монитор + контракт)
+make test-monitor               # только pytest для not-dex-monitor
+make test-monitor ARGS=tests/test_profitability.py   # конкретный файл
+make test-monitor-integration   # fork-тесты (нужен anvil + ETH_RPC_URL)
+make test-contract              # Hardhat-тесты FlashLoan
+```
+
+Для fork-тестов:
+```bash
+# В отдельном терминале запустить anvil с мейннет-форком
+anvil --fork-url $ETH_RPC_URL
+# Затем
+make test-monitor-integration
 ```
 
 ---
 
-## Running the Tests (no wallet, no RPC needed)
+## 9. Типичные проблемы
 
-The test suite uses mock contracts — no Ethereum node or real funds required.
-
-```bash
-npx hardhat test test/FlashLoan.js
-```
-
-Expected output: **13 passing**.
-
-To see gas usage alongside the results:
-
-```bash
-REPORT_GAS=true npx hardhat test test/FlashLoan.js
-```
-
-### What the tests cover
-
-| Suite | Tests |
+| Симптом | Причина / решение |
 |---|---|
-| Deployment | ADDRESSES_PROVIDER, POOL, owner, DEX constants |
-| Access control | Non-owner `requestFlashLoan` reverts; direct `executeOperation` call reverts |
-| Successful arbitrage | V2→V2 arb retains correct profit; V2→V3 arb works; owner can withdraw |
-| Profit guard | Insufficient spread reverts; `minProfit` threshold not met reverts |
-| Withdrawal | Zero-balance reverts; non-owner reverts |
+| Frontend не видит `VITE_*` | Проверьте, что переменные в **корневом** `.env`, не во `frontend/.env`. Перезапустите `make rebuild-web`. |
+| `make deploy` падает на «push address» | `scripts/deploy.js` не вывел строку `DEPLOYED_ADDRESS=0x...`. Поправьте скрипт. |
+| Мониторинг не видит пользователей | Проверьте `INTERNAL_API_KEY` — он должен совпадать в `.env` для api и monitor. |
+| `502` через Caddy в проде | Проверьте, что `web` и `api` healthy: `docker compose ps`. |
+| Mongo connection refused | В Docker используйте хост `mongo:27017` (имя сервиса), а не `localhost`. |
+| Telegram «WebApp is unavailable» | URL Mini App в BotFather не совпадает с `MINIAPP_URL`/ngrok. |
 
 ---
 
-## Compiling
+## 10. Что лежит в корне
 
-```bash
-npx hardhat compile
-```
-
-The compiler uses `viaIR: true` + optimizer (200 runs) to handle the stack
-depth of `executeOperation`. Artifacts land in `artifacts/`.
-
----
-
-## Environment Variables (for deployment)
-
-Copy `.env.example` to `.env` and fill in:
-
-| Variable | Description |
+| Файл / папка | Назначение |
 |---|---|
-| `INFURA_GOERLI_ENDPOINT` | Goerli RPC URL (e.g. `https://goerli.infura.io/v3/<key>`) |
-| `PRIVATE_KEY` | Deployer's private key (no `0x` prefix required by dotenv) |
-
-If either variable is missing the Goerli network is simply omitted from the
-config — local tests still work.
-
----
-
-## Deploying to Goerli (testnet)
-
-> You need Goerli ETH in your wallet. Get some from a faucet before deploying.
-
-### 1. Write a deploy script
-
-Create `scripts/deployFlashLoan.js`:
-
-```js
-const { ethers } = require("hardhat");
-
-async function main() {
-  // Aave V3 PoolAddressesProvider — Goerli testnet
-  const ADDRESSES_PROVIDER = "0xc4dCB5126a895f1CE5e15f4B13b55E5B19c888b9";
-
-  const FlashLoan = await ethers.getContractFactory("FlashLoan");
-  const flashLoan = await FlashLoan.deploy(ADDRESSES_PROVIDER);
-  await flashLoan.waitForDeployment();
-
-  console.log("FlashLoan deployed to:", await flashLoan.getAddress());
-}
-
-main().catch((err) => { console.error(err); process.exit(1); });
-```
-
-### 2. Deploy
-
-```bash
-npx hardhat run scripts/deployFlashLoan.js --network goerli
-```
-
-Save the printed contract address — you'll need it for every interaction.
-
----
-
-## Calling `requestFlashLoan` (triggering an arb)
-
-### Encoding `params`
-
-The `params` argument is an ABI-encoded blob that tells `executeOperation`
-which tokens and routers to use:
-
-```
-abi.encode(
-  address tokenOut,      // intermediate token (e.g. WETH)
-  uint8   buyDexType,    // 0 = V2-compatible, 1 = V3
-  address buyRouter,     // router for the buy leg
-  uint24  buyFee,        // Uniswap V3 fee tier (3000 = 0.3%); ignored for V2
-  uint8   sellDexType,
-  address sellRouter,
-  uint24  sellFee,
-  uint256 minProfit      // revert if net profit < this (in asset units)
-)
-```
-
-### Example: USDC → WETH arb via Uniswap V3 (buy) and SushiSwap (sell)
-
-```js
-const { ethers } = require("hardhat");
-
-// Mainnet addresses
-const FLASH_LOAN = "0x<your deployed contract>";
-const USDC       = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
-const WETH       = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
-const UNI_V3_ROUTER  = "0xE592427A0AEce92De3Edee1F18E0157C05861564";
-const SUSHI_ROUTER   = "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F";
-
-const DEX_V2 = 0;
-const DEX_V3 = 1;
-
-const params = ethers.AbiCoder.defaultAbiCoder().encode(
-  ["address","uint8","address","uint24","uint8","address","uint24","uint256"],
-  [
-    WETH,
-    DEX_V3, UNI_V3_ROUTER,  3000,   // buy WETH cheaply on Uniswap V3 (0.3% pool)
-    DEX_V2, SUSHI_ROUTER,   0,      // sell WETH at a higher price on SushiSwap
-    0n,                             // minProfit = 0 (accept any profit)
-  ]
-);
-
-const flashLoan = await ethers.getContractAt("FlashLoan", FLASH_LOAN);
-const BORROW_AMOUNT = ethers.parseUnits("10000", 6); // 10 000 USDC
-
-const tx = await flashLoan.requestFlashLoan(USDC, BORROW_AMOUNT, params);
-await tx.wait();
-console.log("Arb executed:", tx.hash);
-```
-
-### Supported DEX router addresses (Ethereum mainnet)
-
-| DEX | Type | Router address |
-|---|---|---|
-| Uniswap V2 | V2 | `0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D` |
-| Uniswap V3 | V3 | `0xE592427A0AEce92De3Edee1F18E0157C05861564` |
-| SushiSwap | V2 | `0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F` |
-| ShibaSwap | V2 | `0x03f7724180AA6b939894B5Ca4314783B0b36b329` |
-
----
-
-## Withdrawing Profit
-
-After a successful arbitrage the profit stays in the contract.
-
-```js
-// Withdraw an ERC-20 token
-await flashLoan.withdraw(USDC_ADDRESS);
-
-// Withdraw ETH (if any landed in the contract)
-await flashLoan.withdrawETH();
-```
-
-Only the `owner` (the deployer) can call these.
-
----
-
-## Integration with the DEX Monitor
-
-The Python DEX monitor (`not-dex-monitor/`) detects price discrepancies and
-emits `opportunity` events with `buy_dex`, `sell_dex`, and `expected_profit_pct`.
-To wire the monitor to this contract:
-
-1. Map each DEX name to its router address and type (V2 / V3).
-2. In the event handler, encode `params` and call `requestFlashLoan`.
-3. Use `minProfit` to enforce a floor (e.g. enough to cover gas).
-
-```python
-# Pseudo-code — adapt to your off-chain executor
-DEX_ROUTERS = {
-    "Uniswap V2":  ("0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", 0, 0),
-    "Uniswap V3":  ("0xE592427A0AEce92De3Edee1F18E0157C05861564", 1, 3000),
-    "SushiSwap":   ("0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F", 0, 0),
-    "ShibaSwap":   ("0x03f7724180AA6b939894B5Ca4314783B0b36b329", 0, 0),
-}
-
-def on_opportunity(event):
-    buy_router, buy_type, buy_fee   = DEX_ROUTERS[event["buy_dex"]]
-    sell_router, sell_type, sell_fee = DEX_ROUTERS[event["sell_dex"]]
-
-    params = abi_encode(
-        token_out, buy_type, buy_router, buy_fee,
-        sell_type, sell_router, sell_fee,
-        min_profit_wei,
-    )
-    flash_loan_contract.requestFlashLoan(asset, borrow_amount, params)
-```
-
----
-
-## Key Aave V3 Addresses
-
-| Network | PoolAddressesProvider |
-|---|---|
-| Ethereum mainnet | `0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9` |
-| Goerli testnet | `0xc4dCB5126a895f1CE5e15f4B13b55E5B19c888b9` |
-
-> **Note:** Aave V3 flash loan fee is **0.05%** of the borrowed amount.
-> Your spread must exceed this fee plus gas costs to be profitable.
+| `not-mini-app/`, `not-dex-monitor/`, `not-bot/` | Исходники компонентов проекта |
+| `.env` | Конфиг и секреты |
+| `.env.example` | Шаблон для нового окружения |
+| `docker-compose.yml` | Главный compose-файл |
+| `docker-compose.override.yml` | Dev-патч (auto-pickup для локалки) |
+| `Caddyfile.dev` | Dev-конфиг reverse-proxy Caddy |
+| `Makefile` | Команды сборки и запуска |
+| `seed.js` | Скрипт сидинга MongoDB (`make seed`) |
